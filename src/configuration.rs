@@ -33,6 +33,17 @@ pub struct ServiceConfiguration {
     pub zkgroup_server_public_params: ServerPublicParams,
 }
 
+#[cfg(test)]
+impl ServiceConfiguration {
+    pub(crate) fn with_server(self, url: Url) -> Self {
+        Self {
+            service_url: url.clone(),
+            storage_url: url,
+            ..self
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ServiceCredentials {
     pub aci: Option<uuid::Uuid>,

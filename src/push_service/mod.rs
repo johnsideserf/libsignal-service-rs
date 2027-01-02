@@ -248,6 +248,7 @@ impl PushService {
         .await
     }
 
+    /// Fails with [`ServiceError::NotInGroup`] if we are not in it.
     pub(crate) async fn get_group(
         &mut self,
         credentials: HttpAuth,
@@ -259,7 +260,7 @@ impl PushService {
         )?
         .send()
         .await?
-        .service_error_for_status()
+        .service_error_for_status_with(response::group_state)
         .await?
         .protobuf()
         .await
@@ -371,6 +372,83 @@ mod tests {
             let _ =
                 super::PushService::new(*env, None, "libsignal-service test");
         }
+    }
+
+    /// A server on this machine that gives one answer.
+    fn answering(answer: String) -> super::PushService {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let request = BufReader::new(stream.try_clone().unwrap()).lines();
+            // Up to the empty line: none of these requests has a body.
+            request
+                .take_while(|l| !l.as_ref().unwrap().is_empty())
+                .count();
+            stream.write_all(answer.as_bytes()).unwrap();
+        });
+        let mut service =
+            super::PushService::new(SignalServers::Staging, None, "test");
+        service.cfg = service.cfg.with_server(url.parse().unwrap());
+        service
+    }
+
+    #[tokio::test]
+    async fn only_the_group_servers_own_403_says_that_we_are_not_in_a_group() {
+        use super::{response::SignalServiceResponse, *};
+        const SIGNAL: &str = "X-Signal-Timestamp: 1767312000000\r\n";
+        let no_one = || HttpAuth {
+            username: String::new(),
+            password: String::new(),
+        };
+        for (status, header, not_in_group) in [
+            (403, SIGNAL, true),
+            (403, "", false),
+            (403, "Server: proxy\r\n", false),
+            (401, SIGNAL, false),
+            (401, "", false),
+            (404, SIGNAL, false),
+            (423, SIGNAL, false),
+            (429, SIGNAL, false),
+            (500, SIGNAL, false),
+            (503, "", false),
+        ] {
+            let answer = format!(
+                "HTTP/1.1 {status} X\r\n{header}Content-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            let error = answering(answer.clone()).get_group(no_one()).await;
+            let error = error.unwrap_err();
+            let says_so = matches!(error, ServiceError::NotInGroup);
+            assert_eq!(says_so, not_in_group, "{status} {header}: {error:?}");
+            if status == 401 || (status == 403 && header != SIGNAL) {
+                assert!(matches!(error, ServiceError::Unauthorized));
+            }
+
+            // For the credentials, which another server gives out first.
+            let request = answering(answer).request(
+                Method::GET,
+                Endpoint::service("/v1/certificate/auth/group"),
+                HttpAuthOverride::NoOverride,
+            );
+            let response = request.unwrap().send().await.unwrap();
+            let error = response.service_error_for_status().await.unwrap_err();
+            assert!(!matches!(error, ServiceError::NotInGroup), "{status}");
+        }
+
+        let group = crate::proto::Group {
+            version: 7,
+            ..Default::default()
+        };
+        let body = String::from_utf8(prost::Message::encode_to_vec(&group));
+        let body = body.unwrap();
+        let length = body.len();
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\n{SIGNAL}Content-Length: {length}\r\n\r\n{body}"
+        );
+        let read = answering(answer).get_group(no_one()).await.unwrap();
+        assert_eq!(read, group);
     }
 
     #[test]

@@ -60,6 +60,10 @@ pub enum ServiceError {
     },
     #[error("Authorization failed")]
     Unauthorized,
+    /// The group server's own word, and never a problem with the connection
+    /// or our credentials.
+    #[error("not in this group")]
+    NotInGroup,
     #[error("Registration lock is set: {0:?}")]
     Locked(RegistrationLockFailure),
 

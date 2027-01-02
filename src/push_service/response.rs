@@ -96,6 +96,25 @@ where
     }
 }
 
+/// What the group server says to a request for a group's state. It answers
+/// 401 to credentials that it doesn't take, and 403 to whoever is neither a
+/// member nor invited.
+///
+/// What stands in front of it can answer 403 as well. As in Signal's apps,
+/// only an answer with the header that the server puts on each one counts.
+pub(crate) async fn group_state<R>(response: R) -> Result<R, ServiceError>
+where
+    R: SignalServiceResponse,
+{
+    let is_from_signal = response.header("x-signal-timestamp").is_some();
+    match response.status_code() {
+        StatusCode::FORBIDDEN if is_from_signal => {
+            Err(ServiceError::NotInGroup)
+        },
+        _ => Ok(response),
+    }
+}
+
 /// Endpoint-specific HTTP error decoder.
 ///
 /// Generate an async decode function from status → variant arms:
