@@ -37,7 +37,7 @@ use crate::{
     grpc::GrpcChannels,
     proto::{
         envelope, sync_message::Content as SyncContent, DataMessage,
-        EditMessage, Envelope, ReceiptMessage,
+        EditMessage, Envelope, GroupContextV2, ReceiptMessage,
     },
 };
 
@@ -701,4 +701,59 @@ async fn a_note_to_self_is_sent_once_as_a_transcript() {
     setup.answer([offline()]);
     setup.send(me(), text("milk")).await.unwrap_err();
     assert_eq!(setup.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_group_of_our_own_still_has_one_transcript() {
+    let mut setup = setup().await;
+    let update = DataMessage {
+        group_v2: Some(GroupContextV2 {
+            master_key: Some(vec![7; 32]),
+            revision: Some(0),
+            group_change: None,
+        }),
+        timestamp: Some(TIMESTAMP),
+        ..Default::default()
+    };
+    for (answer, arrived) in
+        [(Ok(Reply::Success(())), true), (offline(), false)]
+    {
+        setup.answer([answer]);
+        let (members, devices) = setup
+            .sender
+            .send_message_to_group_and_devices(
+                [],
+                update.clone(),
+                TIMESTAMP,
+                false,
+            )
+            .await;
+        assert!(members.is_empty());
+        assert_eq!(devices.is_ok(), arrived);
+        let requests = setup.take_sent();
+        assert_eq!(requests.len(), 1);
+        if arrived {
+            let copy = transcript(setup.phone.read(&requests[0]).await);
+            assert_eq!(copy.message.as_ref(), Some(&update));
+            assert_eq!(copy.destination_service_id, None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_group_message_that_our_devices_miss_still_reaches_the_members() {
+    let mut setup = setup().await;
+    setup.answer([Ok(Reply::Success(())), offline()]);
+    let (members, devices) = setup
+        .sender
+        .send_message_to_group_and_devices(
+            [(bob().into(), None, false)],
+            text("hi"),
+            TIMESTAMP,
+            false,
+        )
+        .await;
+    assert!(members.iter().all(Result::is_ok));
+    assert_eq!(members.len(), 1);
+    assert!(devices.is_err());
 }

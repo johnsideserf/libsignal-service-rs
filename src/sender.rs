@@ -483,6 +483,25 @@ where
         timestamp: u64,
         online: bool,
     ) -> Vec<SendMessageResult> {
+        // Note: the result of sending a sync message is not included in results
+        // See Signal Android `SignalServiceMessageSender.java:2817`
+        let (results, _) = self
+            .send_message_to_group_and_devices(
+                recipients, message, timestamp, online,
+            )
+            .await;
+        results
+    }
+
+    /// Like [`Self::send_message_to_group`], but also says whether our own
+    /// other devices got their copy. `Ok` if there are none.
+    pub async fn send_message_to_group_and_devices(
+        &mut self,
+        recipients: impl AsRef<[(ServiceId, Option<UnidentifiedAccess>, bool)]>,
+        message: impl Into<ContentBody>,
+        timestamp: u64,
+        online: bool,
+    ) -> (Vec<SendMessageResult>, Result<(), MessageSenderError>) {
         let content_body: ContentBody = message.into();
         let mut results = vec![];
 
@@ -512,6 +531,7 @@ where
             results.push(result);
         }
 
+        let mut synced = Ok(());
         // we only need to send a synchronization message once
         if needs_sync_in_results || self.is_multi_device().await {
             if let Some(sync_message) = self
@@ -522,8 +542,6 @@ where
                     &results,
                 )
             {
-                // Note: the result of sending a sync message is not included in results
-                // See Signal Android `SignalServiceMessageSender.java:2817`
                 if let Err(error) = self
                     .try_send_message(
                         self.local_aci.into(),
@@ -536,11 +554,12 @@ where
                     .await
                 {
                     error!(%error, "failed to send a synchronization message");
+                    synced = Err(error);
                 }
             }
         }
 
-        results
+        (results, synced)
     }
 
     /// Send a sender-key retry receipt
