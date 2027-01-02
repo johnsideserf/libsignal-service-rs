@@ -103,6 +103,19 @@ impl GrpcChannels {
         })
     }
 
+    /// Channels without TLS, to the server of a test.
+    #[cfg(test)]
+    pub(crate) fn plain(url: String) -> Self {
+        let channel = InterceptedService::new(
+            Endpoint::from_shared(url).unwrap().connect_lazy(),
+            ChatInterceptor::unauthenticated(),
+        );
+        Self {
+            authenticated: Some(channel.clone()),
+            unauthenticated: channel,
+        }
+    }
+
     pub fn authenticated(&self) -> Result<ChatChannel, ServiceError> {
         self.authenticated.clone().ok_or(ServiceError::Unauthorized)
     }

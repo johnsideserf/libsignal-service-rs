@@ -439,6 +439,11 @@ impl<C: WebSocketType> SignalWebSocket<C> {
         (websocket, requests)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_grpc(self, grpc: GrpcChannels) -> Self {
+        Self { grpc, ..self }
+    }
+
     pub fn servers(&self) -> SignalServers {
         self.unidentified_push_service.servers
     }

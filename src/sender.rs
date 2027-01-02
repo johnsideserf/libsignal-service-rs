@@ -352,6 +352,8 @@ where
     }
 
     /// Send a message `content` to a single `recipient`.
+    ///
+    /// A sync message goes to our own other devices, whoever `recipient` is.
     #[tracing::instrument(
         skip(self, unidentified_access, message),
         fields(unidentified_access = unidentified_access.is_some(), recipient = recipient.service_id_string()),
@@ -359,20 +361,34 @@ where
     pub async fn send_message(
         &mut self,
         recipient: &ServiceId,
-        mut unidentified_access: Option<&UnidentifiedAccess>,
+        unidentified_access: Option<&UnidentifiedAccess>,
         message: impl Into<ContentBody>,
         timestamp: u64,
         include_pni_signature: bool,
         online: bool,
     ) -> SendMessageResult {
         let content_body = message.into();
+
+        // Our other devices are the recipient here, so they need no copy.
+        // sync messages are never sent as unidentified (reasons unclear), see: https://github.com/signalapp/Signal-Android/blob/main/libsignal-service/src/main/java/org/whispersystems/signalservice/api/SignalServiceMessageSender.java#L779
+        if matches!(content_body, ContentBody::SynchronizeMessage(..)) {
+            return self
+                .try_send_message(
+                    self.local_aci.into(),
+                    None,
+                    &content_body,
+                    timestamp,
+                    include_pni_signature,
+                    online,
+                )
+                .await;
+        }
+
         let message_to_self = recipient == &self.local_aci;
-        let sync_message =
-            matches!(content_body, ContentBody::SynchronizeMessage(..));
         let is_multi_device = self.is_multi_device().await;
 
         // only send a sync message when sending to self and skip the rest of the process
-        if message_to_self && is_multi_device && !sync_message {
+        if message_to_self && is_multi_device {
             debug!("sending note to self");
             if let Some(sync_message) = self
                 .create_multi_device_sent_transcript_content(
@@ -400,11 +416,6 @@ where
             }
         }
 
-        // sync messages are never sent as unidentified (reasons unclear), see: https://github.com/signalapp/Signal-Android/blob/main/libsignal-service/src/main/java/org/whispersystems/signalservice/api/SignalServiceMessageSender.java#L779
-        if sync_message {
-            unidentified_access.take();
-        }
-
         // try to send the original message to all the recipient's devices
         let result = self
             .try_send_message(
@@ -423,19 +434,16 @@ where
         };
 
         if needs_sync || is_multi_device {
-            let sync_body = if sync_message {
-                Some(content_body)
-            } else {
-                // Only some ContentBody types are syncable to self,
-                // not getting a content body to sync is not an error.
-                self.create_multi_device_sent_transcript_content(
+            // Only some ContentBody types are syncable to self,
+            // not getting a content body to sync is not an error.
+            if let Some(body) = self
+                .create_multi_device_sent_transcript_content(
                     Some(recipient),
                     content_body,
                     timestamp,
                     Some(&result),
                 )
-            };
-            if let Some(body) = sync_body {
+            {
                 debug!("sending multi-device sync message");
                 // Note: the recipient's result counts, as in
                 // `send_message_to_group`. They may have the message already.
@@ -1158,3 +1166,6 @@ where
         }))
     }
 }
+
+#[cfg(test)]
+mod send_message_tests;
