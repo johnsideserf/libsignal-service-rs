@@ -1,15 +1,25 @@
 use libsignal_protocol::Aci;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
-use zkgroup::profiles::{ProfileKeyCommitment, ProfileKeyVersion};
+use zkgroup::profiles::{
+    ProfileKeyCommitment, ProfileKeyCredentialRequestContext, ProfileKeyVersion,
+};
 
 use crate::{
     content::ServiceError,
-    push_service::response::SignalServiceResponse,
+    push_service::response::{error_mapper, SignalServiceResponse},
     push_service::AvatarWrite,
     utils::{serde_base64, serde_optional_base64},
     websocket::{self, account::DeviceCapabilities, SignalWebSocket},
 };
+
+// Signal-Server: controllers/ProfileController.java:158
+// (PUT /v1/profile)
+error_mapper! {
+    write_profile_errors:
+        // 403: forbidden, ProfileController.java:189
+        FORBIDDEN => PaymentAddressForbidden,
+}
 
 /// A donation badge returned by the server on profile fetch.
 ///
@@ -56,9 +66,12 @@ pub struct SignalServiceProfile {
     #[serde(default, with = "serde_optional_base64")]
     pub about_emoji: Option<Vec<u8>>,
 
-    // TODO: not sure whether this is via optional_base64
-    // #[serde(default, with = "serde_optional_base64")]
-    // pub payment_address: Option<Vec<u8>>,
+    /// Encrypted. Left out if the requested version isn't the current one.
+    #[serde(default, with = "serde_optional_base64")]
+    pub payment_address: Option<Vec<u8>>,
+    /// Encrypted.
+    #[serde(default, with = "serde_optional_base64")]
+    pub phone_number_sharing: Option<Vec<u8>>,
     pub avatar: Option<String>,
     pub unidentified_access: Option<String>,
 
@@ -87,6 +100,62 @@ struct SignalServiceProfileWrite<'s> {
     same_avatar: bool,
     #[serde(with = "serde_base64")]
     commitment: &'s [u8],
+}
+
+/// Replaces our profile except for the avatar and the badges. The server
+/// deletes the fields that are `None`.
+///
+/// There is no `badgeIds`: without it the server leaves the badges alone,
+/// whereas an empty list hides them all.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProfileWriteKeepingAvatar<'s> {
+    /// Hex-encoded
+    pub version: &'s str,
+    #[serde(with = "serde_base64")]
+    pub commitment: &'s [u8],
+    #[serde(with = "serde_base64")]
+    pub name: &'s [u8],
+    #[serde(with = "serde_optional_base64")]
+    pub about: Option<&'s [u8]>,
+    #[serde(with = "serde_optional_base64")]
+    pub about_emoji: Option<&'s [u8]>,
+    #[serde(with = "serde_optional_base64")]
+    pub payment_address: Option<&'s [u8]>,
+    #[serde(with = "serde_optional_base64")]
+    pub phone_number_sharing: Option<&'s [u8]>,
+    /// With both `true` the server keeps the avatar that it has, if any.
+    pub avatar: bool,
+    pub same_avatar: bool,
+}
+
+/// A request for the credential of a profile key, and the path to send it to.
+fn profile_key_credential_request<R: rand::Rng + rand::CryptoRng>(
+    csprng: &mut R,
+    address: Aci,
+    profile_key: zkgroup::profiles::ProfileKey,
+    server_public_params: &zkgroup::ServerPublicParams,
+) -> Result<(ProfileKeyCredentialRequestContext, String), ServiceError> {
+    let mut randomness = [0u8; 32];
+    csprng.fill_bytes(&mut randomness);
+    let context = server_public_params
+        .create_profile_key_credential_request_context(
+            randomness,
+            address,
+            profile_key,
+        );
+    let request = hex::encode(bincode::serialize(&context.get_request())?);
+    let version =
+        bincode::serialize(&profile_key.get_profile_key_version(address))?;
+    let version =
+        std::str::from_utf8(&version).expect("hex encoded profile key version");
+    let path = format!(
+        "/v1/profile/{}/{}/{}?credentialType=expiringProfileKey",
+        address.service_id_string(),
+        version,
+        request
+    );
+    Ok((context, path))
 }
 
 impl SignalWebSocket<websocket::Identified> {
@@ -130,25 +199,12 @@ impl SignalWebSocket<websocket::Identified> {
             #[serde(default, with = "serde_optional_base64")]
             credential: Option<Vec<u8>>,
         }
-        let mut randomness = [0u8; 32];
-        csprng.fill_bytes(&mut randomness);
-        let context = server_public_params
-            .create_profile_key_credential_request_context(
-                randomness,
-                address,
-                profile_key,
-            );
-        let request = hex::encode(bincode::serialize(&context.get_request())?);
-        let version =
-            bincode::serialize(&profile_key.get_profile_key_version(address))?;
-        let version = std::str::from_utf8(&version)
-            .expect("hex encoded profile key version");
-        let path = format!(
-            "/v1/profile/{}/{}/{}?credentialType=expiringProfileKey",
-            address.service_id_string(),
-            version,
-            request
-        );
+        let (context, path) = profile_key_credential_request(
+            csprng,
+            address,
+            profile_key,
+            server_public_params,
+        )?;
         let profile: CredentialProfile = self
             .http_request(Method::GET, path)?
             .send()
@@ -175,6 +231,59 @@ impl SignalWebSocket<websocket::Identified> {
                 zkgroup::Timestamp::from_epoch_seconds(now),
             )?,
         )
+    }
+
+    /// The profile under `profile_key`, or `None` if that isn't the account's
+    /// current one. Only for the current one does the server give out a
+    /// credential and the payment address.
+    pub(crate) async fn retrieve_current_profile<
+        R: rand::Rng + rand::CryptoRng,
+    >(
+        &mut self,
+        csprng: &mut R,
+        address: Aci,
+        profile_key: zkgroup::profiles::ProfileKey,
+        server_public_params: &zkgroup::ServerPublicParams,
+    ) -> Result<Option<SignalServiceProfile>, ServiceError> {
+        #[derive(Deserialize)]
+        struct ProfileAndCredential {
+            #[serde(flatten)]
+            profile: SignalServiceProfile,
+            #[serde(default, with = "serde_optional_base64")]
+            credential: Option<Vec<u8>>,
+        }
+        let (_, path) = profile_key_credential_request(
+            csprng,
+            address,
+            profile_key,
+            server_public_params,
+        )?;
+        let response: ProfileAndCredential = self
+            .http_request(Method::GET, path)?
+            .send()
+            .await?
+            .service_error_for_status()
+            .await?
+            .json()
+            .await?;
+        // Not verified: that takes time in which the profile may change, and
+        // the credential itself isn't used.
+        let has_credential =
+            response.credential.is_some_and(|bytes| !bytes.is_empty());
+        Ok(has_credential.then_some(response.profile))
+    }
+
+    /// See [`AccountManager::update_about`][crate::AccountManager::update_about].
+    pub(crate) async fn write_profile_keeping_avatar(
+        &mut self,
+        profile: &ProfileWriteKeepingAvatar<'_>,
+    ) -> Result<(), ServiceError> {
+        self.http_request(Method::PUT, "/v1/profile")?
+            .send_json(profile)
+            .await?
+            .service_error_for_status_with(write_profile_errors)
+            .await?;
+        Ok(())
     }
 
     /// Writes a profile and returns the avatar URL, if one was provided.

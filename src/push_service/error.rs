@@ -160,6 +160,8 @@ pub enum ServiceError {
     VerificationDeliveryFailed(VerificationDeliveryFailure),
     #[error("device transfer required")]
     DeviceTransferAvailable,
+    #[error("payment address not allowed in the region of this account")]
+    PaymentAddressForbidden,
     #[error("no username hash is set for this account")]
     UsernameHashNotSet,
     #[error("attachment too large")]

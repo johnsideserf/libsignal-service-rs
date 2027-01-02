@@ -41,6 +41,7 @@ use crate::utils::BASE64_RELAXED;
 use crate::websocket::account::{
     AccountAttributes, DeviceCapabilities, DeviceInfo,
 };
+use crate::websocket::profile::ProfileWriteKeepingAvatar;
 use crate::websocket::registration::CaptchaAttributes;
 use crate::websocket::{self, SignalWebSocket};
 
@@ -74,6 +75,8 @@ pub enum ProfileManagerError {
     ServiceError(#[from] ServiceError),
     #[error(transparent)]
     ProfileCipherError(#[from] ProfileCipherError),
+    #[error("our profile can't be changed: {reason}")]
+    UnreadableProfile { reason: &'static str },
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -632,6 +635,88 @@ impl AccountManager {
             .await?)
     }
 
+    /// Change the about text and the about emoji of our own profile, each only
+    /// if given. An empty one clears it.
+    ///
+    /// A write replaces the whole profile, so the current one is read right
+    /// before, and its other fields go back as they are, still encrypted. The
+    /// server doesn't notice if another device changes the profile between the
+    /// two.
+    ///
+    /// Without a credential for our profile key nothing is written: the key
+    /// isn't the current one then, so the server hides the payment address,
+    /// and a write would bring an old profile back.
+    ///
+    /// Panics if no `profile_key` was set.
+    pub async fn update_about<R: Rng + CryptoRng>(
+        &mut self,
+        aci: Aci,
+        about: Option<String>,
+        about_emoji: Option<String>,
+        server_public_params: &zkgroup::ServerPublicParams,
+        csprng: &mut R,
+    ) -> Result<(), ProfileManagerError> {
+        let profile_key =
+            self.profile_key.expect("set profile key in AccountManager");
+        let cipher = ProfileCipher::new(profile_key);
+        // Before the read, to keep the time between read and write short.
+        let about = about
+            .map(|about| cipher.encrypt_about(about, csprng))
+            .transpose()?;
+        let about_emoji = about_emoji
+            .map(|emoji| cipher.encrypt_emoji(emoji, csprng))
+            .transpose()?;
+        let version =
+            bincode::serialize(&profile_key.get_profile_key_version(aci))
+                .map_err(ServiceError::from)?;
+        let version = std::str::from_utf8(&version)
+            .expect("profile_key_version is hex encoded string");
+        let commitment = bincode::serialize(&profile_key.get_commitment(aci))
+            .map_err(ServiceError::from)?;
+
+        let current = self
+            .websocket
+            .retrieve_current_profile(
+                csprng,
+                aci,
+                profile_key,
+                server_public_params,
+            )
+            .await?
+            .ok_or(ProfileManagerError::UnreadableProfile {
+                reason: "our profile key isn't the current one",
+            })?;
+        let name = current
+            .name
+            .as_deref()
+            .filter(|name| {
+                matches!(
+                    cipher.decrypt_name(name),
+                    Ok(Some(name)) if !name.given_name.is_empty()
+                )
+            })
+            .ok_or(ProfileManagerError::UnreadableProfile {
+                reason: "its name can't be read",
+            })?;
+
+        self.websocket
+            .write_profile_keeping_avatar(&ProfileWriteKeepingAvatar {
+                version,
+                commitment: &commitment,
+                name,
+                about: about.as_deref().or(current.about.as_deref()),
+                about_emoji: about_emoji
+                    .as_deref()
+                    .or(current.about_emoji.as_deref()),
+                payment_address: current.payment_address.as_deref(),
+                phone_number_sharing: current.phone_number_sharing.as_deref(),
+                avatar: true,
+                same_avatar: true,
+            })
+            .await?;
+        Ok(())
+    }
+
     /// Set profile attributes
     ///
     /// Signal Android does not allow unsetting voice/video.
@@ -832,6 +917,9 @@ pub fn decrypt_device_name(
         Ok(String::from_utf8_lossy(&plaintext).to_string())
     }
 }
+
+#[cfg(test)]
+mod update_about_tests;
 
 #[cfg(test)]
 mod tests {

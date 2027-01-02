@@ -417,6 +417,28 @@ impl<C: WebSocketType> SignalWebSocket<C> {
         )
     }
 
+    /// A websocket without a connection: its requests go to the receiver.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn unconnected() -> (
+        Self,
+        mpsc::Receiver<(
+            WebSocketRequestMessage,
+            oneshot::Sender<Result<WebSocketResponseMessage, ServiceError>>,
+        )>,
+    ) {
+        let (request_sink, requests) = mpsc::channel(1);
+        let servers = SignalServers::Staging;
+        let websocket = Self {
+            _type: PhantomData,
+            unidentified_push_service: PushService::new(servers, None, "test"),
+            grpc: GrpcChannels::new(&servers.into(), None, "test").unwrap(),
+            inner: Arc::new(Mutex::new(SignalWebSocketInner { stream: None })),
+            request_sink,
+        };
+        (websocket, requests)
+    }
+
     pub fn servers(&self) -> SignalServers {
         self.unidentified_push_service.servers
     }
